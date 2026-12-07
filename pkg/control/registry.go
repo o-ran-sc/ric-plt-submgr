@@ -35,6 +35,11 @@ import (
 //
 //-----------------------------------------------------------------------------
 
+// Layout of RESTSubscription.Created. The value is produced with time.Now(),
+// that is in the local time of the submgr process, and has to be parsed back
+// in the same location.
+const restSubscriptionTimeLayout = "2006-01-02 15:04:05.000"
+
 type RESTSubscription struct {
 	Created          string
 	xAppServiceName  string
@@ -233,7 +238,7 @@ func (r *Registry) CreateRESTSubscription(restSubId *string, xappServiceName *st
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	newRestSubscription := RESTSubscription{}
-	newRestSubscription.Created = time.Now().Format("2006-01-02 15:04:05.000")
+	newRestSubscription.Created = time.Now().Format(restSubscriptionTimeLayout)
 	newRestSubscription.xAppServiceName = *xappServiceName
 	newRestSubscription.xAppRmrEndPoint = *xAppRmrEndPoint
 	newRestSubscription.Meid = *maid

@@ -190,6 +190,11 @@ func NewControl() *Control {
 		c.rateLimiterWrapper.WrapHandler(c.DeleteAllXappSubscriptions), "DELETE")
 
 	if readSubsFromDb == "true" {
+		// Discard stored subscriptions of E2 nodes that have restarted while
+		// submgr was down. Done before the subscriptions are read, so that
+		// stale records are not restored in the first place.
+		c.PurgeStaleSubscriptionsFromSdl()
+
 		// Read subscriptions from db
 		err := c.ReadE2Subscriptions()
 		if err != nil {
@@ -287,6 +292,206 @@ func (c *Control) ReadRESTSubscriptions() error {
 	}
 	xapp.Logger.Debug("Continuing without retring")
 	return err
+}
+
+// -------------------------------------------------------------------
+// Discards stored subscriptions that were created before their E2 node
+// last changed connection state.
+//
+// A subscription read back from SDL may have been created on an earlier
+// incarnation of its E2 node. When the node restarts while submgr is
+// down, the node completes a fresh E2 Setup and holds no subscriptions,
+// but the stored record still names it and the RNIB reports it
+// CONNECTED, so the restore path cannot separate that case from a
+// restart of submgr alone. The creation time of the subscription and
+// the time the node last changed connection state do separate them: a
+// subscription created before that moment no longer exists on the node.
+//
+// This runs before the subscriptions are read into the registry, so
+// that stale records are not restored and no ongoing subscription
+// processing is involved.
+//
+// Subscriptions are kept whenever the comparison cannot be made.
+// -------------------------------------------------------------------
+func (c *Control) PurgeStaleSubscriptionsFromSdl() {
+
+	xapp.Logger.Debug("PurgeStaleSubscriptionsFromSdl()")
+
+	restSubscriptions, err := c.ReadAllRESTSubscriptionsFromSdlWithRetry()
+	if err != nil {
+		xapp.Logger.Error("PurgeStaleSubscriptionsFromSdl(): REST subscriptions read failed, nothing purged. Error: %s", err.Error())
+		return
+	}
+	if len(restSubscriptions) == 0 {
+		return
+	}
+
+	staleRanNames := c.GetStaleE2Nodes(restSubscriptions)
+	if len(staleRanNames) == 0 {
+		return
+	}
+
+	// Both sets of records are read before either of them is removed, so
+	// that a database error cannot leave the REST subscriptions of an E2
+	// node removed while its E2 subscriptions remain.
+	register, err := c.ReadAllSubscriptionsFromSdlWithRetry()
+	if err != nil {
+		xapp.Logger.Error("PurgeStaleSubscriptionsFromSdl(): E2 subscriptions read failed, nothing purged. Error: %s", err.Error())
+		return
+	}
+
+	c.PurgeE2SubscriptionsFromSdl(staleRanNames, register)
+	c.PurgeRESTSubscriptionsFromSdl(staleRanNames, restSubscriptions)
+}
+
+// -------------------------------------------------------------------
+// Reads the stored REST subscriptions, waiting for the database the
+// same way the restore path does. Without the wait a database that is
+// not up yet would let stale records through, which is exactly the
+// case where submgr has just restarted.
+// -------------------------------------------------------------------
+func (c *Control) ReadAllRESTSubscriptionsFromSdlWithRetry() (map[string]*RESTSubscription, error) {
+
+	var err error
+	var restSubscriptions map[string]*RESTSubscription
+	for i := 0; dbRetryForever == "true" || i < dbTryCount; i++ {
+		restSubscriptions, err = c.ReadAllRESTSubscriptionsFromSdl()
+		if err == nil {
+			return restSubscriptions, nil
+		}
+		xapp.Logger.Error("%v", err)
+		<-time.After(1 * time.Second)
+	}
+	return nil, err
+}
+
+// -------------------------------------------------------------------
+// Reads the stored E2 subscriptions, waiting for the database the same
+// way the restore path does.
+// -------------------------------------------------------------------
+func (c *Control) ReadAllSubscriptionsFromSdlWithRetry() (map[uint32]*Subscription, error) {
+
+	var err error
+	var register map[uint32]*Subscription
+	for i := 0; dbRetryForever == "true" || i < dbTryCount; i++ {
+		_, register, err = c.ReadAllSubscriptionsFromSdl()
+		if err == nil {
+			return register, nil
+		}
+		xapp.Logger.Error("%v", err)
+		<-time.After(1 * time.Second)
+	}
+	return nil, err
+}
+
+// -------------------------------------------------------------------
+// Returns the E2 nodes whose stored subscriptions were all created
+// before the node last changed connection state.
+//
+// An E2 node holds no subscriptions once it has completed E2 Setup, so
+// after a restart of the node every subscription of that node is
+// stale. A node that also has subscriptions created after the change
+// is left out, because the records then do not describe a restart and
+// the safe reading is to keep them.
+// -------------------------------------------------------------------
+func (c *Control) GetStaleE2Nodes(restSubscriptions map[string]*RESTSubscription) map[string]bool {
+
+	// Time each E2 node named by a stored subscription last changed
+	// connection state. Nodes the RNIB cannot answer for, and nodes
+	// carrying no timestamp, are left out and keep their subscriptions.
+	statusUpdated := make(map[string]time.Time)
+	for _, restSubscription := range restSubscriptions {
+		ranName := restSubscription.Meid
+		if ranName == "" {
+			continue
+		}
+		if _, found := statusUpdated[ranName]; found {
+			continue
+		}
+		nodebInfo, err := c.e2IfStateDb.XappRnibGetNodeb(ranName)
+		if err != nil {
+			xapp.Logger.Error("GetStaleE2Nodes(): RNIB read failed, keeping the subscriptions of the E2 node. RanName=%s, Error: %v", ranName, err)
+			continue
+		}
+		statusUpdateTimeStamp := nodebInfo.GetStatusUpdateTimeStamp()
+		if statusUpdateTimeStamp == 0 {
+			xapp.Logger.Debug("GetStaleE2Nodes(): E2 node carries no status update timestamp, keeping its subscriptions. RanName=%s", ranName)
+			continue
+		}
+		statusUpdated[ranName] = time.Unix(0, int64(statusUpdateTimeStamp))
+	}
+
+	// Place every stored subscription on one side of that time. A creation
+	// time that cannot be parsed is counted as newer, so that the node is
+	// not purged on the strength of a record that cannot be read.
+	olderCount := make(map[string]uint32)
+	newerCount := make(map[string]uint32)
+	for restSubId, restSubscription := range restSubscriptions {
+		ranName := restSubscription.Meid
+		nodeStatusUpdated, found := statusUpdated[ranName]
+		if !found {
+			continue
+		}
+		created, err := time.ParseInLocation(restSubscriptionTimeLayout, restSubscription.Created, time.Local)
+		if err != nil {
+			xapp.Logger.Error("GetStaleE2Nodes(): Cannot parse the creation time, keeping the subscriptions of the E2 node. RestSubId=%s, RanName=%s, Created=%s, Error: %v",
+				restSubId, ranName, restSubscription.Created, err)
+			newerCount[ranName]++
+			continue
+		}
+		if created.Before(nodeStatusUpdated) {
+			xapp.Logger.Info("GetStaleE2Nodes(): Stored subscription was created before the last connection of its E2 node. RestSubId=%s, RanName=%s, Created=%s, E2NodeStatusUpdated=%s",
+				restSubId, ranName, created.Format(restSubscriptionTimeLayout), nodeStatusUpdated.Format(restSubscriptionTimeLayout))
+			olderCount[ranName]++
+		} else {
+			newerCount[ranName]++
+		}
+	}
+
+	staleRanNames := make(map[string]bool)
+	for ranName, olderSubscriptions := range olderCount {
+		if newerCount[ranName] != 0 {
+			xapp.Logger.Debug("GetStaleE2Nodes(): E2 node has stored subscriptions on both sides of its last connection, keeping all of them. RanName=%s, Older=%v, Newer=%v",
+				ranName, olderSubscriptions, newerCount[ranName])
+			continue
+		}
+		staleRanNames[ranName] = true
+	}
+	return staleRanNames
+}
+
+// -------------------------------------------------------------------
+// Removes the stored E2 subscriptions of the given E2 nodes.
+// -------------------------------------------------------------------
+func (c *Control) PurgeE2SubscriptionsFromSdl(staleRanNames map[string]bool, register map[uint32]*Subscription) {
+
+	for subId, subs := range register {
+		if subs.Meid == nil || staleRanNames[subs.Meid.RanName] == false {
+			continue
+		}
+		if err := c.RemoveSubscriptionFromSdl(subId); err != nil {
+			xapp.Logger.Error("PurgeE2SubscriptionsFromSdl(): Remove failed. subId=%v, RanName=%s, Error: %s", subId, subs.Meid.RanName, err.Error())
+			continue
+		}
+		xapp.Logger.Info("PurgeE2SubscriptionsFromSdl(): Removed a stale E2 subscription. subId=%v, RanName=%s", subId, subs.Meid.RanName)
+	}
+}
+
+// -------------------------------------------------------------------
+// Removes the stored REST subscriptions of the given E2 nodes.
+// -------------------------------------------------------------------
+func (c *Control) PurgeRESTSubscriptionsFromSdl(staleRanNames map[string]bool, restSubscriptions map[string]*RESTSubscription) {
+
+	for restSubId, restSubscription := range restSubscriptions {
+		if staleRanNames[restSubscription.Meid] == false {
+			continue
+		}
+		if err := c.RemoveRESTSubscriptionFromSdl(restSubId); err != nil {
+			xapp.Logger.Error("PurgeRESTSubscriptionsFromSdl(): Remove failed. RestSubId=%s, RanName=%s, Error: %s", restSubId, restSubscription.Meid, err.Error())
+			continue
+		}
+		xapp.Logger.Info("PurgeRESTSubscriptionsFromSdl(): Removed a stale REST subscription. RestSubId=%s, RanName=%s", restSubId, restSubscription.Meid)
+	}
 }
 
 // -------------------------------------------------------------------
